@@ -1981,6 +1981,7 @@ async function readParshaRepositoryJson(fileName, optionalFile) {
 let githubSelectorBusy = false;
 let githubRepositoryPaths = [];
 let githubRepositoryAccount = null;
+let githubOuterSelectionHandler = null;
 
 function requestGitHubAccount() {
   return new Promise(resolve => {
@@ -2043,6 +2044,7 @@ async function startGitHubPortionSelection() {
       option.textContent = path.replace(/\.json$/i, '');
       select.appendChild(option);
     }
+    githubOuterSelectionHandler = select.onchange;
     select.onchange = null;
     parshaRepositorySource = 'alternateGithub';
     document.getElementById('activeFilesPopup').style.display = 'block';
@@ -2080,6 +2082,7 @@ async function openActiveFilesSelector(
   parshaRepositorySource = "github";
   githubRepositoryAccount = null;
   githubRepositoryPaths = [];
+  githubOuterSelectionHandler = null;
   localParshaFiles = new Map();
   localAudioDirectoryHandle = null;
   localLineAudioFiles = new Map();
@@ -2145,8 +2148,20 @@ async function openActiveFilesSelector(
   popup.style.display = "block";
 }
 
-function closeActiveFilesSelector() {
+function resetGitHubSecondarySelection() {
+  if (parshaRepositorySource !== "alternateGithub") return;
+  parshaRepositorySource = "github";
+  githubRepositoryAccount = null;
+  githubRepositoryPaths = [];
+  populateActiveFilesSelect(activeFiles, true);
+  document.getElementById("activeFilesSelect").onchange = githubOuterSelectionHandler;
+  githubOuterSelectionHandler = null;
+  editExistingMode = false;
+}
+
+function closeActiveFilesSelector(preserveLoadedSource = false) {
   document.getElementById("activeFilesPopup").style.display = "none";
+  if (preserveLoadedSource !== true) resetGitHubSecondarySelection();
 }
 function populateBluePanelFromFile(data) {
 
@@ -2282,6 +2297,7 @@ if (
 }
 
 buildActiveLyricsLines(lyricsData);
+const preserveLoadedSource = !editExistingMode;
 if (editExistingMode) {
 
   populateBluePanelFromFile(data);
@@ -2294,7 +2310,7 @@ if (editExistingMode) {
 
 }
 
-closeActiveFilesSelector();
+closeActiveFilesSelector(preserveLoadedSource);
 
   } catch (err) {
     console.error(err);
@@ -2891,6 +2907,8 @@ function closeActiveFileViewer() {
   document.getElementById(
     "activeFileViewerOverlay"
   ).style.display = "none";
+
+  resetGitHubSecondarySelection();
 }
 async function loadParshaFile(fileName) {
   try {
