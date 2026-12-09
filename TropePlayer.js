@@ -7,6 +7,7 @@ let displayVowels = false;
 let dummyvar ;
 let playAllEnable = false;
 let playAllResolve = null;
+let audioPlaybackMode = null;
 //alert("SCRIPT START");
 function ipadLog(msg) {
   const box = document.getElementById("ipadDebugBox");
@@ -99,6 +100,31 @@ let smoothAudioContext = null;
 let smoothSourceNode = null;
 let activeFileLines = [];
 let activeFiles = [];
+
+/* Parsha repository source state.
+   GitHub remains the default. Local mode affects only ParshaRepository files;
+   ./Trope/ and Pocket Torah source/fallback handling remain unchanged. */
+let parshaRepositorySource = "github";
+let localParshaFiles = new Map();
+let localAudioDirectoryHandle = null;
+let localLineAudioFiles = new Map();
+let localAudioObjectUrl = null;
+let localSourceCatalog = null;
+let onlineHHSource = null;
+let onlineHHDisplayName = null;
+let onlineHHCatalog = null;
+let onlineHHReading = null;
+let onlinePlaybackGeneration = 0;
+let onlineMp3Cancel = null;
+let localPortionHandles = new Map();
+let localSelectedPortion = null;
+let localMp3StopTimer = null;
+let ptEnabled = false;
+let usePocketTorah = false;
+let ptParshaName = "";
+let ptLineData = [];
+let ptPlaybackSegments = [];
+
 let resolveMunachChoice = null;
 const dirtyColor = "maroon";
 const cleanColor = "darkgreen";
@@ -1464,39 +1490,569 @@ ipadTrace("ABOUT TO parse index.json");
     alert("Error loading Parsha repository index: " + err.message);
   }
 }
-async function openActiveFilesSelector(useEditMode = false) {
-  editExistingMode = useEditMode;
-if (!startupModeSelected) {
-return;
-}
 
-ipadTrace("ENTER openActiveFilesSelector");
-  await loadParshaRepositoryIndex();
-
-  const popup = document.getElementById("activeFilesPopup");
+function populateActiveFilesSelect(fileNames, includeLocalChoice) {
   const select = document.getElementById("activeFilesSelect");
-
   select.innerHTML = "";
 
-  if (!activeFiles || activeFiles.length === 0) {
-    alert("No active files were loaded from index.json.");
-    return;
-  }
-
-  activeFiles.forEach(function(fileName) {
+  fileNames.forEach(function(fileName) {
     const opt = document.createElement("option");
     opt.value = fileName;
     opt.textContent = fileName;
     select.appendChild(opt);
   });
 
-  const githubOption = document.createElement("option");
-  githubOption.value = "__GITHUB__";
-  githubOption.textContent = "GitHub";
-  select.appendChild(githubOption);
+  if (includeLocalChoice) {
+    const localOpt = document.createElement("option");
+    localOpt.value = "__LOCAL__";
+    localOpt.textContent = "Local";
+    select.appendChild(localOpt);
+
+    const githubOpt = document.createElement("option");
+    githubOpt.value = "__GITHUB__";
+    githubOpt.textContent = "GitHub";
+    select.appendChild(githubOpt);
+  }
+}
+
+async function chooseLocalParshaRepositoryFolder() {
+  if (!("showDirectoryPicker" in window)) {
+    alert(
+      "Local folder selection requires a browser that supports the directory picker."
+    );
+    return null;
+  }
+
+  try {
+    return await window.showDirectoryPicker({
+      mode: "read"
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function getLocalParshaRepositoryHandle(selectedHandle) {
+  if (!selectedHandle) {
+    return null;
+  }
+
+  // Allow either the ParshaRepository folder itself or its parent/root.
+  if (selectedHandle.name === "ParshaRepository") {
+    return selectedHandle;
+  }
+
+  try {
+    return await selectedHandle.getDirectoryHandle("ParshaRepository");
+  } catch (err) {
+    if (err && err.name === "NotFoundError") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function buildLocalParshaFileMap(parshaDirectoryHandle) {
+  const fileMap = new Map();
+
+  for await (const [name, handle] of parshaDirectoryHandle.entries()) {
+    if (handle.kind === "file") {
+      fileMap.set(name, handle);
+    }
+  }
+
+  return fileMap;
+}
+
+function getLocalParshaNames(fileMap) {
+  return Array.from(fileMap.keys())
+    .filter(function(fileName) {
+      return fileName.toLowerCase().endsWith(".json") &&
+             fileName.toLowerCase() !== "index.json" &&
+             !fileName.toLowerCase().endsWith("_lyrics.json");
+    })
+    .map(function(fileName) {
+      return fileName.slice(0, -5);
+    })
+    .sort(function(a, b) {
+      return a.localeCompare(b);
+    });
+}
+
+async function activateLocalParshaRepository() {
+  const selectedHandle = await chooseLocalParshaRepositoryFolder();
+  if (!selectedHandle) return false;
+  // New source-root layout: HH_TINR.json and one directory per portion.
+  const portions = new Map();
+  let catalog = null;
+  for await (const [name, handle] of selectedHandle.entries()) {
+    if (handle.kind === "file" && /^HH_[^/]+\.json$/i.test(name)) {
+      try {
+        const candidate = JSON.parse(await (await handle.getFile()).text());
+        if (candidate.readings && Array.isArray(candidate.readings)) catalog = candidate;
+      } catch (err) { console.warn("Invalid local HH catalog", name, err); }
+    }
+    if (handle.kind === "directory" && name !== "ParshaRepository") {
+      if (await getLocalParshaRepositoryHandle(handle)) portions.set(name, handle);
+    }
+  }
+  if (portions.size) {
+    localSourceCatalog = catalog;
+    localPortionHandles = portions;
+    localSelectedPortion = null;
+    parshaRepositorySource = "local";
+    activeFiles = [...portions.keys()].sort((a,b) => a.localeCompare(b));
+    populateActiveFilesSelect(activeFiles, false);
+    console.log("[Local] Source root:", selectedHandle.name, "portions:", activeFiles);
+    return true;
+  }
+  // Preserve the existing single-portion local selection behavior.
+  const parshaDirectoryHandle = await getLocalParshaRepositoryHandle(selectedHandle);
+  if (!parshaDirectoryHandle) {
+    alert("No portion folders or ParshaRepository found in the selected directory.");
+    return false;
+  }
+  const candidateMap = await buildLocalParshaFileMap(parshaDirectoryHandle);
+  const localNames = getLocalParshaNames(candidateMap);
+  if (!localNames.length) { alert("No Parsha JSON files were found in ParshaRepository."); return false; }
+  localSourceCatalog = null;
+  onlineHHSource = null; onlineHHCatalog = null; onlineHHReading = null;
+  localPortionHandles = new Map();
+  localSelectedPortion = null;
+  await setLocalPortionFiles(selectedHandle, candidateMap);
+  activeFiles = localNames;
+  populateActiveFilesSelect(activeFiles, false);
+  return true;
+}
+
+async function setLocalPortionFiles(portionHandle, knownMap = null) {
+  const repository = await getLocalParshaRepositoryHandle(portionHandle);
+  if (!repository) throw new Error("ParshaRepository missing in " + portionHandle.name);
+  localParshaFiles = knownMap || await buildLocalParshaFileMap(repository);
+  localAudioDirectoryHandle = portionHandle;
+  localLineAudioFiles = new Map();
+  for await (const [name, handle] of portionHandle.entries()) {
+    if (handle.kind === "file" && name.toLowerCase().endsWith(".wav"))
+      localLineAudioFiles.set(name.toLowerCase(), handle);
+  }
+  localSelectedPortion = portionHandle.name;
+  parshaRepositorySource = "local";
+}
+
+function getLocalFullTracks() {
+  if (parshaRepositorySource !== "local" || !localSourceCatalog || !localSelectedPortion) return null;
+  const reading = localSourceCatalog.readings.find(r =>
+    String(r.id || r.name || "").toLowerCase() === localSelectedPortion.toLowerCase() ||
+    (Array.isArray(r.aliases) && r.aliases.some(alias =>
+      String(alias).toLowerCase() === localSelectedPortion.toLowerCase()))
+  );
+  const full = reading?.aliyot?.find(a => String(a.num).toLowerCase() === "full");
+  return Array.isArray(full?.tracks) && full.tracks.length ? full.tracks : null;
+}
+
+function resetLocalPlaybackAfterFailure() {
+  // Local-mode only: leave portion, verse text, and directory handles intact.
+  if (parshaRepositorySource !== "local") return;
+  playAllEnable = false;
+  if (localMp3StopTimer) clearInterval(localMp3StopTimer);
+  localMp3StopTimer = null;
+  player.pause();
+  player.onended = null;
+  player.onerror = null;
+  player.onloadedmetadata = null;
+  if (playAllResolve) {
+    const resolvePending = playAllResolve;
+    playAllResolve = null;
+    resolvePending();
+  }
+  clearLyricsPlayingHighlight();
+  const popup = document.getElementById("hebrewLinePopup");
+  if (popup) popup.style.display = "none";
+  setPlayAllButtonStopped();
+  audioPlaybackMode = null;
+}
+function localNoAudio() {
+  resetLocalPlaybackAfterFailure();
+  alert("Selected audio playback not available. Please select Pocket Torah.");
+}
+function selectedAudioUnavailable() {
+  resetLocalPlaybackAfterFailure();
+  alert("Selected audio playback not available. Please select Pocket Torah.");
+}
+function sourceCredit(sourceId, fallback) {
+  const source = sourceId && lyricsSourcesCatalog?.[String(sourceId).toUpperCase()];
+  return source ? [source.name, source.location].filter(Boolean).join(" — ") : (fallback || sourceId || "");
+}
+// Place attribution beside the currently playing lyrics row, not at fixed page coordinates.
+let attributionAnchorLine = null;
+let attributionPositionQueued = false;
+function positionLyricsAttribution(lineNumber) {
+  const popup = document.getElementById("hebrewLinePopup");
+  const row = document.querySelector('.active-file-lyrics-row[data-line-number="' + lineNumber + '"]');
+  if (!popup || !row || popup.style.display === "none") return;
+  attributionAnchorLine = lineNumber;
+  popup.style.position = "fixed";
+  popup.style.visibility = "hidden"; // Measure even if a prior position was hidden.
+  const rect = row.getBoundingClientRect();
+  const height = popup.getBoundingClientRect().height;
+  const gap = 10;
+  const margin = 8;
+  const button = document.getElementById("playAllLyricsBtn");
+  const buttonRect = button?.getBoundingClientRect();
+  // Protect the Stop/Play All button, as well as the playing verse.
+  // Only a visible button can obstruct a viewport-fixed popup.
+  const protectedRects = [rect];
+  if (buttonRect && buttonRect.width && buttonRect.height &&
+      buttonRect.bottom > 0 && buttonRect.top < window.innerHeight) {
+    protectedRects.push(buttonRect);
+  }
+  const intersects = (top, protectedRect) =>
+    top < protectedRect.bottom + gap && top + height > protectedRect.top - gap;
+  const clear = top =>
+    top >= margin && top + height <= window.innerHeight - margin &&
+    protectedRects.every(r => !intersects(top, r));
+
+  // Prefer above the verse, unless this obscures the Play All/Stop control.
+  // When that happens, put the credit below the verse AND the control.
+  const above = rect.top - gap - height;
+  const below = Math.max(rect.bottom, buttonRect && protectedRects.includes(buttonRect)
+    ? buttonRect.bottom : rect.bottom) + gap;
+  let top = clear(above) ? above : clear(below) ? below : null;
+  if (top === null) {
+    // Try the remaining available space above both protected elements.
+    const upper = Math.min(...protectedRects.map(r => r.top)) - gap - height;
+    if (clear(upper)) top = upper;
+  }
+  if (top === null) return; // Never cover the active verse or Stop button.
+  popup.style.top = top + "px";
+  popup.style.visibility = "visible";
+}
+function queueLyricsAttributionPosition() {
+  if (attributionPositionQueued) return;
+  attributionPositionQueued = true;
+  requestAnimationFrame(() => {
+    attributionPositionQueued = false;
+    const popup = document.getElementById("hebrewLinePopup");
+    if (attributionAnchorLine !== null && popup?.style.display === "block")
+      positionLyricsAttribution(attributionAnchorLine);
+  });
+}
+window.addEventListener("scroll", queueLyricsAttributionPosition, true);
+window.addEventListener("resize", queueLyricsAttributionPosition);
+function setSourcePlaybackCredit(lineNumber, sourceId, fallback) {
+  const box = document.getElementById("hebrewLineText");
+  const popup = document.getElementById("hebrewLinePopup");
+  // This routine is used for source MP3 playback, not WAV or Pocket Torah.
+  const portionName = document.getElementById("activeFileViewerTitle")?.textContent.trim() || "";
+  const isHHTrope = /^HH_/i.test(portionName) && !usePocketTorah;
+  const renderCredit = () => {
+    if (!box) return;
+    box.textContent = "Audio playback for line " + lineNumber + " — " + sourceCredit(sourceId, fallback);
+    if (isHHTrope) {
+      box.appendChild(document.createElement("br"));
+      box.appendChild(document.createTextNode("High Holiday Trope"));
+    }
+  };
+  renderCredit();
+  if (popup) {
+    popup.style.display = "block";
+    positionLyricsAttribution(lineNumber);
+  }
+  // Refresh if the asynchronous shared catalog has not yet arrived.
+  if (!lyricsSourcesCatalog) lyricsSourcesReady.then(() => {
+    if (popup?.style.display === "block") {
+      renderCredit();
+      positionLyricsAttribution(lineNumber);
+    }
+  });
+}
+function localMp3Credit(lineNumber) {
+  setSourcePlaybackCredit(lineNumber, localSourceCatalog?.source, localSourceCatalog?.sourceName);
+}
+
+function stopLocalMp3Segment() {
+  if (localMp3StopTimer) clearInterval(localMp3StopTimer);
+  localMp3StopTimer = null;
+  player.pause();
+  player.onended = null;
+  player.onerror = null;
+}
+async function playLocalMp3Track(track) {
+  if (!track || !track.audioUrl || !Number.isFinite(Number(track.start))) throw new Error("Invalid MP3 track");
+  stopLocalMp3Segment();
+  return new Promise((resolve,reject) => {
+    let finished = false;
+    function finish(error) {
+      if (finished) return;
+      finished = true;
+      onlineMp3Cancel = null;
+      if (localMp3StopTimer) clearInterval(localMp3StopTimer);
+      localMp3StopTimer = null;
+      player.pause(); player.onended = null; player.onerror = null;
+      error ? reject(error) : resolve();
+    }
+    if (parshaRepositorySource === "github" && onlineHHCatalog) onlineMp3Cancel = () => finish();
+    player.onerror = () => finish(new Error("MP3 playback failed"));
+    player.onended = () => finish();
+    player.src = track.audioUrl;
+    player.load();
+    const begin = () => {
+      try { player.currentTime = Number(track.start); }
+      catch (err) { finish(err); return; }
+      player.play().catch(finish);
+      if (track.end != null && Number.isFinite(Number(track.end))) {
+        localMp3StopTimer = setInterval(() => {
+          if (player.currentTime >= Number(track.end)) finish();
+        }, 60);
+      }
+    };
+    if (player.readyState >= 1) begin();
+    else player.addEventListener("loadedmetadata", begin, {once:true});
+  });
+}
+async function playLocalLyricsLine(lineNumber) {
+  const tracks = getLocalFullTracks();
+  const track = tracks?.find(t => Number(t.lineNumber) === lineNumber);
+  const sectionName = document.getElementById("activeFileViewerTitle").textContent.trim();
+  const wavPath = audioPath + encodeURIComponent(sectionName) + "/" + encodeURIComponent(sectionName + "_line" + lineNumber + ".wav");
+  try {
+    if (!tracks) {
+      if (!getLocalLineAudioFilename(lineNumber)) { localNoAudio(); return; }
+      showTropeTrainerCreditLine(lineNumber);
+      await playTropeTrainerLineAudio(wavPath, lineNumber);
+      return; // WAV event handlers finish playback asynchronously.
+    }
+    try {
+      if (!track) throw new Error("Line missing from Full catalog");
+      localMp3Credit(lineNumber);
+      await playLocalMp3Track(track);
+    } catch (err) {
+      console.error("Local MP3 playback failed:", err);
+      if (getLocalLineAudioFilename(lineNumber) &&
+          confirm("MP3 playback failed. Local WAV files are available. Use WAV playback instead?")) {
+        showTropeTrainerCreditLine(lineNumber);
+        await playTropeTrainerLineAudio(wavPath, lineNumber);
+        return;
+      }
+      localNoAudio();
+      return;
+    }
+    clearLyricsPlayingHighlight();
+    document.getElementById("hebrewLinePopup").style.display = "none";
+    audioPlaybackMode = null;
+  } catch (err) {
+    console.error("Local line playback error:", err);
+    localNoAudio();
+  }
+}
+
+// Online HH lookup is optional; only the explicitly selected portion can enable it.
+async function loadOnlineHHForPortion(portionName) {
+  onlinePlaybackGeneration++;
+  if (onlineMp3Cancel) onlineMp3Cancel();
+  onlineHHSource = null;
+  onlineHHDisplayName = null;
+  onlineHHCatalog = null;
+  onlineHHReading = null;
+  if (parshaRepositorySource !== "github") return;
+  const pointer = await readParshaRepositoryJson(portionName + "_Source.json", true);
+  if (!pointer) return; // Existing WAV route, unchanged.
+  const source = String(pointer.source || "").trim().toUpperCase();
+  if (!/^[A-Z0-9_-]+$/.test(source)) throw new Error("Invalid source pointer for " + portionName);
+  const response = await fetch("HH_" + source + ".json?v=" + Date.now(), {cache:"no-store"});
+  if (!response.ok) throw new Error("HH_" + source + ".json unavailable (HTTP " + response.status + ")");
+  const catalog = await response.json();
+  if (String(catalog.source || "").toUpperCase() !== source || !Array.isArray(catalog.readings))
+    throw new Error("Invalid HH catalog for " + source);
+  const reading = catalog.readings.find(r =>
+    String(r.id || r.name || "").toLowerCase() === portionName.toLowerCase() ||
+    (Array.isArray(r.aliases) && r.aliases.some(alias =>
+      String(alias).toLowerCase() === portionName.toLowerCase()))
+  );
+  if (!reading) throw new Error("Reading " + portionName + " not found in HH_" + source + ".json");
+  onlineHHSource = source;
+  onlineHHDisplayName = String(pointer.sourceName || catalog.sourceName || source).trim();
+  onlineHHCatalog = catalog;
+  onlineHHReading = reading;
+  console.log("[HH Online]", portionName, source, catalog.playbackType);
+}
+function onlineHHTracks() {
+  if (!onlineHHReading) return null;
+  const full = onlineHHReading.aliyot?.find(a => String(a.num).toLowerCase() === "full");
+  return Array.isArray(full?.tracks) ? full.tracks : null;
+}
+function onlineHHIsTimed() {
+  return !!onlineHHCatalog && onlineHHCatalog.playbackType === "mp3-sequential-segments";
+}
+function onlineHHUnavailable(message) {
+  console.error("[HH Online]", message);
+  clearLyricsPlayingHighlight();
+  const popup = document.getElementById("hebrewLinePopup");
+  if (popup) popup.style.display = "none";
+  audioPlaybackMode = null;
+  alert(message);
+}
+async function playOnlineHHLine(lineNumber) {
+  if (!onlineHHIsTimed()) {
+    onlineHHUnavailable("The " + onlineHHSource + " playback engine is not yet implemented in TropePlayer.");
+    return;
+  }
+  const track = onlineHHTracks()?.find(t => Number(t.lineNumber) === lineNumber);
+  if (!track) { onlineHHUnavailable("No " + onlineHHSource + " recording for line " + lineNumber); return; }
+  const generation = ++onlinePlaybackGeneration;
+  try {
+    localMp3CreditOnline(lineNumber);
+    await playLocalMp3Track(track);
+  } catch (err) {
+    if (generation === onlinePlaybackGeneration) onlineHHUnavailable("Online HH audio failed: " + err.message);
+  } finally {
+    if (generation === onlinePlaybackGeneration) {
+      clearLyricsPlayingHighlight();
+      const popup = document.getElementById("hebrewLinePopup");
+      if (popup) popup.style.display = "none";
+      audioPlaybackMode = null;
+    }
+  }
+}
+function localMp3CreditOnline(lineNumber) {
+  setSourcePlaybackCredit(lineNumber, onlineHHSource, onlineHHDisplayName || onlineHHCatalog?.sourceName);
+}
+
+async function readParshaRepositoryJson(fileName, optionalFile) {
+  if (parshaRepositorySource === "local") {
+    const localFile = localParshaFiles.get(fileName);
+
+    if (!localFile) {
+      if (optionalFile) {
+        return null;
+      }
+      throw new Error("Could not find local file " + fileName);
+    }
+
+    const file = await localFile.getFile();
+    const parsed = JSON.parse(await file.text());
+    console.log("[Parsha] Source: LOCAL; Loaded:", fileName);
+    return parsed;
+  }
+
+  const response = await fetch(
+    "ParshaRepository/" +
+    encodeURIComponent(fileName) +
+    "?v=" +
+    Date.now(),
+    { cache: "no-store" }
+  );
+
+  if (!response.ok) {
+    if (optionalFile) {
+      return null;
+    }
+    throw new Error(
+      "Could not load " + fileName + ". Status: " + response.status
+    );
+  }
+
+  const parsed = await response.json();
+  console.log("[Parsha] Source: GITHUB; Loaded: ParshaRepository/" + fileName);
+  return parsed;
+}
+
+async function openActiveFilesSelector(
+  useEditMode = false
+) {
+
+  editExistingMode = useEditMode;
+
+  if (!startupModeSelected) {
+    return;
+  }
+
+  ipadTrace(
+    "ENTER openActiveFilesSelector"
+  );
+
+  const popup =
+    document.getElementById(
+      "activeFilesPopup"
+    );
+
+  const select =
+    document.getElementById(
+      "activeFilesSelect"
+    );
+
+  // Each new Active Files session begins with GitHub and the Local option.
+  // The local folder remains active only during the current loading session.
+  parshaRepositorySource = "github";
+  localParshaFiles = new Map();
+  localAudioDirectoryHandle = null;
+  localLineAudioFiles = new Map();
+  localSourceCatalog = null;
+  localPortionHandles = new Map();
+  localSelectedPortion = null;
+  if (localAudioObjectUrl) {
+    URL.revokeObjectURL(localAudioObjectUrl);
+    localAudioObjectUrl = null;
+  }
+  await loadParshaRepositoryIndex();
+
+  if (
+    !activeFiles ||
+    activeFiles.length === 0
+  ) {
+    alert(
+      "No active files were loaded from index.json."
+    );
+    return;
+  }
+
+  populateActiveFilesSelect(
+    activeFiles,
+    true
+  );
+
+  select.onchange =
+    async function() {
+
+      if (select.value === "__GITHUB__") {
+        editExistingMode = false;
+        closeActiveFilesSelector();
+        return;
+      }
+
+      if (
+        select.value !== "__LOCAL__"
+      ) {
+        return;
+      }
+
+      const localActivated =
+        await activateLocalParshaRepository();
+
+      /*
+        If the user cancels the directory
+        picker, remain in GitHub mode.
+      */
+      if (!localActivated) {
+
+        parshaRepositorySource =
+          "github";
+
+        await loadParshaRepositoryIndex();
+
+        populateActiveFilesSelect(
+          activeFiles,
+          true
+        );
+      }
+    };
 
   popup.style.display = "block";
 }
+
 function closeActiveFilesSelector() {
   document.getElementById("activeFilesPopup").style.display = "none";
 }
@@ -1526,11 +2082,32 @@ function populateBluePanelFromFile(data) {
     "Blue panel populated from existing file."
   );
 }
+async function loadPocketTorahAudioDurationFromElement(audioPath) {
+  return await new Promise(function(resolve, reject) {
+    const audio = document.createElement("audio");
+
+    audio.preload = "metadata";
+    audio.src = audioPath;
+
+    audio.onloadedmetadata = function() {
+      resolve(audio.duration);
+    };
+
+    audio.onerror = function() {
+      reject(
+        new Error(
+          "Could not load Pocket Torah audio metadata: " +
+          audioPath
+        )
+      );
+    };
+  });
+}
+
 async function loadSelectedActiveFile() {
  ipadTrace("ENTER SelectedActiveFile");
   const selectedFile = document.getElementById("activeFilesSelect").value;
 
-  // Placeholder for future GitHub account and repository selection.
   if (selectedFile === "__GITHUB__") {
     editExistingMode = false;
     closeActiveFilesSelector();
@@ -1547,35 +2124,73 @@ async function loadSelectedActiveFile() {
       : selectedFile + ".json";
 
   try {
+    if (parshaRepositorySource === "local" && localPortionHandles.has(selectedFile)) {
+      await setLocalPortionFiles(localPortionHandles.get(selectedFile));
+    }
 console.log("selectedFile =", selectedFile);
 console.log("jsonFile =", jsonFile);
-    const response =
-     await fetch(
-  "ParshaRepository/" +
-  encodeURIComponent(jsonFile) +
-  "?v=" +
-  Date.now(),
-  { cache: "no-store" }
-);
-
-    if (!response.ok) {
-      alert("Could not load " + jsonFile);
-      return;
-    }
-
-    const data = await response.json();
+    const data =
+      await readParshaRepositoryJson(jsonFile, false);
 // Test Diag
 
 const lyricsData =
   await loadMatchingLyricsFile(selectedFile);
+
+// Resolve optional online source pointer only; local directory behavior is unchanged.
+await loadOnlineHHForPortion(selectedFile.replace(/\.json$/i, ""));
 
 if (!editExistingMode) {
   displayVowels = confirm(
     "Confirm displaying vowels on YHVH if contained in source reference.\n\nClick Cancel to omit vowels."
   );
 }
-    buildActiveLyricsLines(lyricsData);
 
+ptEnabled = false;
+usePocketTorah = false;
+ptParshaName = "";
+ptLineData = [];
+ptPlaybackSegments = [];
+pocketTorahCheckbox.checked = false;
+pocketTorahControl.style.display = "none";
+
+if (
+  lyricsData &&
+  typeof lyricsData.title === "string" &&
+  lyricsData.title.endsWith("-PT")
+) {
+  ptEnabled = true;
+  ptParshaName = lyricsData.title.slice(0, -3);
+
+  // A newly loaded PT Lyrics file defines a new Pocket Torah reading.
+  // PT.js owns the reset/source policy; TropePlayer owns this reset trigger.
+  await PocketTorah.resetSourceForNewReading();
+
+  const preparedPocketTorah =
+    await PocketTorah.runWithSourceFallback(function() {
+      return PocketTorah.preparePlaybackData(
+        ptParshaName,
+        lyricsData.lines,
+        loadPocketTorahAudioDurationFromElement
+      );
+    });
+
+  ptLineData = preparedPocketTorah.lineData;
+  ptPlaybackSegments = preparedPocketTorah.playbackSegments;
+
+  pocketTorahControl.style.display = "";
+
+  console.log(
+    "Pocket Torah portion:",
+    ptParshaName
+  );
+
+  console.log(
+    "Pocket Torah lines:",
+    ptLineData
+  );
+}
+
+buildActiveLyricsLines(lyricsData);
 if (editExistingMode) {
 
   populateBluePanelFromFile(data);
@@ -1611,21 +2226,15 @@ console.log("selectedFile for lyrics =", selectedFile);
 console.log("lyricsFile =", lyricsFile);
 
   try {
-    const response =
-      await fetch(
-        "ParshaRepository/" +
-        encodeURIComponent(lyricsFile) +
-        "?v=" +
-        Date.now(),
-        { cache: "no-store" }
-      );
+    const lyricsData =
+      await readParshaRepositoryJson(lyricsFile, true);
 
-    if (!response.ok) {
+    if (!lyricsData) {
       console.warn("No matching lyrics file found:", lyricsFile);
       return null;
     }
 
-    return await response.json();
+    return lyricsData;
 
   } catch (err) {
     console.warn("Error loading lyrics file:", lyricsFile, err);
@@ -1633,8 +2242,86 @@ console.log("lyricsFile =", lyricsFile);
   }
 }
 
+// World ORT direct, source-hosted individual verse playback (Alt+Click).
+// Keep explicit biblical references separate from the display's sequential line numbers.
+const ortVerseBase = "https://scrollscraper.adatshalom.net/ORT_MP3s.recoded";
+let ortLyricsVerseReferences = [];
+const ortBookNumbers = {
+  GE: 1, GEN: 1, GENESIS: 1, BERESHIT: 1,
+  EX: 2, EXO: 2, EXODUS: 2, SHEMOT: 2,
+  LE: 3, LEV: 3, LEVITICUS: 3, VAYIKRA: 3,
+  NU: 4, NUM: 4, NUMBERS: 4, BAMIDBAR: 4,
+  DE: 5, DEU: 5, DEUT: 5, DEUTERONOMY: 5, DEVARIM: 5
+};
+function parseOrtVerseReference(value) {
+  if (typeof value !== "string") return null;
+  const match = value.trim().match(/^([A-Za-z]+)\s*[:. ]\s*(\d+)\s*[:.]\s*(\d+)$/);
+  if (!match) return null;
+  const book = ortBookNumbers[match[1].toUpperCase()];
+  const chapter = Number(match[2]);
+  const verse = Number(match[3]);
+  if (!book || chapter < 1 || chapter > 99 || verse < 1 || verse > 99) return null;
+  return { book, chapter, verse };
+}
+function getOrtVerseUrl(lineNumber) {
+  const ref = ortLyricsVerseReferences[lineNumber];
+  if (!ref) return null;
+
+  const filename = String(ref.chapter).padStart(2, "0") +
+    String(ref.verse).padStart(2, "0") + ".mp3";
+
+  // Exodus chapter 40 is hosted in this TropePlayer repository.
+  // Other verses retain the existing World ORT source URL.
+  if (ref.book === 2 && ref.chapter === 40) {
+    return "https://trope.isokie.com/Exodus40/" + filename;
+  }
+
+  return ortVerseBase + "/t" + ref.book + "/" + filename;
+}
+function playOrtLyricsVerse(lineNumber) {
+  const url = getOrtVerseUrl(lineNumber);
+  if (!url) {
+    alert("World ORT playback requires a biblical reference (for example EX:20:03) in this lyrics line's JSON. The display line number is not a verse reference.");
+    return;
+  }
+  audioPlaybackMode = "lyrics";
+  clearLyricsPlayingHighlight();
+  const row = document.querySelector('.active-file-lyrics-row[data-line-number="' + lineNumber + '"]');
+  row?.querySelector(".active-file-lyrics-box")?.classList.add("lyrics-playing");
+  const popup = document.getElementById("hebrewLinePopup");
+  const message = document.getElementById("hebrewLineText");
+  message.style.fontSize = "24px";
+  message.textContent = "Audio playback for line " + lineNumber + " — World ORT © 1997";
+  popup.style.display = "block";
+  positionLyricsAttribution(lineNumber);
+  player.pause();
+  player.onended = null;
+  player.onerror = null;
+  player.src = url;
+  player.onended = () => {
+    clearLyricsPlayingHighlight();
+    popup.style.display = "none";
+    audioPlaybackMode = null;
+  };
+  player.onerror = () => {
+    console.error("World ORT MP3 unavailable:", url, player.error);
+    alert("World ORT recording unavailable for this verse.");
+    clearLyricsPlayingHighlight();
+    popup.style.display = "none";
+    audioPlaybackMode = null;
+  };
+  player.play().catch(err => {
+    console.error("World ORT playback failed:", err);
+    alert("World ORT playback could not start.");
+    clearLyricsPlayingHighlight();
+    popup.style.display = "none";
+    audioPlaybackMode = null;
+  });
+}
+
 function buildActiveLyricsLines(lyricsData) {
   activeLyricsLines = [];
+  ortLyricsVerseReferences = [];
 
   if (!lyricsData || !lyricsData.lines) {
     return;
@@ -1645,6 +2332,11 @@ function buildActiveLyricsLines(lyricsData) {
 
     activeLyricsLines[lineNumber] =
       lineItem.words || [];
+    // Only explicit, unambiguous verse references qualify; never assume Line-N = verse N.
+    ortLyricsVerseReferences[lineIndex + 1] =
+      parseOrtVerseReference(lineItem.ref) ||
+      parseOrtVerseReference(lineItem.verseRef) ||
+      parseOrtVerseReference(lineItem.lineName);
   });
 }
 
@@ -1696,6 +2388,12 @@ lineRow.style.cursor = "pointer";
 
 lineRow.onclick = function() {
 
+  if (audioPlaybackMode !== null) {
+    return;
+  }
+
+  audioPlaybackMode = "trope";
+
   if (document.getElementById("notePlaybackCheckbox").checked) {
 
     playActiveFileLine(lineNumber);
@@ -1738,9 +2436,46 @@ lyricsRow.dataset.lineNumber = lineNumber;
 lyricsRow.onclick = function(event) {
 
   event.stopPropagation();
+  if (audioPlaybackMode !== null) {
+    return;
+  }
+
+  // Alt+Click plays the source-hosted World ORT MP3 for this biblical verse.
+  // Ctrl takes precedence if both modifiers are pressed.
+  if (event.altKey && !event.ctrlKey) {
+    playOrtLyricsVerse(lineNumber);
+    return;
+  }
+
+  // Deliberate private WAV override for a single lyrics line.
+  // Ordinary clicks never initiate TropeTrainer WAV playback.
+  if (event.ctrlKey) {
+    audioPlaybackMode = "lyrics";
+    const sectionName = document.getElementById("activeFileViewerTitle").textContent.trim();
+    const wavPath = audioPath + encodeURIComponent(sectionName) + "/" +
+      encodeURIComponent(sectionName + "_line" + lineNumber + ".wav");
+    lyricsBox.classList.add("lyrics-playing");
+    showTropeTrainerCreditLine(lineNumber);
+    playTropeTrainerLineAudio(wavPath, lineNumber);
+    return;
+  }
+  if (!usePocketTorah && parshaRepositorySource === "github" && !onlineHHCatalog) {
+    selectedAudioUnavailable();
+    return;
+  }
+  if (!usePocketTorah && parshaRepositorySource === "local" && !getLocalFullTracks() && !getLocalLineAudioFilename(lineNumber)) {
+    selectedAudioUnavailable();
+    return;
+  }
+  audioPlaybackMode = "lyrics";
+if (usePocketTorah) {
+  playPocketTorahAudio(lineNumber);
+  return;
+}
+
 lyricsBox.classList.add("lyrics-playing");
 
-  showTropeTrainerCreditLine(lineNumber);
+  if (!onlineHHCatalog) showTropeTrainerCreditLine(lineNumber);
 
   const sectionName =
     document.getElementById("activeFileViewerTitle")
@@ -1753,7 +2488,9 @@ lyricsBox.classList.add("lyrics-playing");
     "/" +
     encodeURIComponent(sectionName + "_line" + lineNumber + ".wav");
 
-  playTropeTrainerLineAudio(wavPath, lineNumber);
+  if (parshaRepositorySource === "local") playLocalLyricsLine(lineNumber);
+  else if (onlineHHCatalog) playOnlineHHLine(lineNumber);
+  else { audioPlaybackMode = null; clearLyricsPlayingHighlight(); }
 
 };
 
@@ -1877,9 +2614,186 @@ toggleLyricsDisplayRows();
   overlay.style.display = "block";
 }
 
+function playPocketTorahAll() {
+  if (playPocketTorahAll.stopHandler) {
 
+    player.pause();
+
+    player.removeEventListener(
+      "timeupdate",
+      playPocketTorahAll.stopHandler
+    );
+
+       playPocketTorahAll.stopHandler = null;
+
+    clearLyricsPlayingHighlight();
+
+    document.getElementById(
+      "hebrewLinePopup"
+    ).style.display = "none";
+
+    audioPlaybackMode = null;
+    setPlayAllButtonStopped();
+
+    return;
+  }
+
+audioPlaybackMode = "playAll";
+  const segment =
+    ptPlaybackSegments[0];
+
+  if (!segment) {
+    console.error(
+      "Pocket Torah playback segment not found."
+    );
+audioPlaybackMode = null;
+    return;
+  }
+
+  /*
+    Remove an individual-verse stop handler
+    if one is still attached.
+  */
+  if (playPocketTorahAudio.stopHandler) {
+    player.removeEventListener(
+      "timeupdate",
+      playPocketTorahAudio.stopHandler
+    );
+
+    playPocketTorahAudio.stopHandler = null;
+  }
+
+  player.pause();
+
+  player.src =
+    segment.audioPath;
+
+  player.currentTime =
+    segment.startTime;
+  highlightLyricsLineForPlayAll(1);
+  scrollLyricsLineIntoView(1);
+  showTropeTrainerCreditLine(1);
+
+let currentLineNumber = 1;
+playPocketTorahAll.stopHandler =
+  function() {
+    for (
+      let lineIndex = currentLineNumber;
+      lineIndex < ptLineData.length;
+      lineIndex++
+    ) {
+      const nextLine =
+        ptLineData[lineIndex];
+
+      if (
+        player.currentTime >=
+        nextLine.startTime
+      ) {
+        currentLineNumber =
+          lineIndex + 1;
+
+        highlightLyricsLineForPlayAll(
+          currentLineNumber
+        );
+
+        scrollLyricsLineIntoView(
+          currentLineNumber
+        );
+
+        showTropeTrainerCreditLine(
+          currentLineNumber
+        );
+      } else {
+        break;
+      }
+    }
+    if (
+      player.currentTime >=
+      segment.endTime
+    ) {
+      player.pause();
+
+player.removeEventListener(
+  "timeupdate",
+  playPocketTorahAll.stopHandler
+);
+
+playPocketTorahAll.stopHandler = null;
+
+clearLyricsPlayingHighlight();
+
+document.getElementById(
+  "hebrewLinePopup"
+).style.display = "none";
+
+audioPlaybackMode = null;
+setPlayAllButtonStopped();
+    }  };
+
+player.addEventListener(
+  "timeupdate",
+  playPocketTorahAll.stopHandler
+);
+setPlayAllButtonRunning();
+  player.play();
+
+  console.log(
+    "Pocket Torah Play All started:",
+    segment
+  );
+}
 function closeActiveFileViewer() {
+
+  // Stop any playback using the normal audio player.
   stopPlayAllLyrics();
+
+  // Remove any Pocket Torah individual-line stop handler.
+  if (playPocketTorahAudio.stopHandler) {
+    player.removeEventListener(
+      "timeupdate",
+      playPocketTorahAudio.stopHandler
+    );
+
+    playPocketTorahAudio.stopHandler = null;
+  }
+
+  // Remove any Pocket Torah Play All stop handler.
+  if (playPocketTorahAll.stopHandler) {
+    player.removeEventListener(
+      "timeupdate",
+      playPocketTorahAll.stopHandler
+    );
+
+    playPocketTorahAll.stopHandler = null;
+  }
+
+  // Stop Smooth trope playback if it is active.
+  if (smoothSourceNode) {
+    try {
+      smoothSourceNode.stop();
+    } catch (err) {
+      console.warn(
+        "Could not stop Smooth playback:",
+        err
+      );
+    }
+
+    smoothSourceNode = null;
+  }
+
+  // Clear any remaining audio callbacks.
+  player.onended = null;
+  player.onerror = null;
+
+  // Restore playback to the idle state.
+  audioPlaybackMode = null;
+
+  clearLyricsPlayingHighlight();
+  setPlayAllButtonStopped();
+
+  document.getElementById(
+    "hebrewLinePopup"
+  ).style.display = "none";
 
   lineCount = 0;
 
@@ -1887,26 +2801,20 @@ function closeActiveFileViewer() {
     "activeFileViewerOverlay"
   ).style.display = "none";
 }
-
 async function loadParshaFile(fileName) {
+  try {
+    const data =
+      await readParshaRepositoryJson(fileName, false);
 
-  const response = await fetch(
-    "ParshaRepository/" +
-    encodeURIComponent(fileName) +
-    "?v=" +
-    Date.now(),
-    { cache: "no-store" }
-  );
+    // action here with the loaded file data
+    console.log(data);
+    return data;
 
-  if (!response.ok) {
+  } catch (err) {
+    console.error(err);
     alert("Could not load " + fileName);
-    return;
+    return null;
   }
-
-  const data = await response.json();
-
-  // action here with the loaded file data
-  console.log(data);
 }
 
 function toggleLyricsDisplayRows() {
@@ -1988,7 +2896,7 @@ function playActiveFileLine(lineNumber) {
       document.getElementById(
         "hebrewLinePopup"
       ).style.display = "none";
-
+audioPlaybackMode = null;
     });
 }
 
@@ -2075,7 +2983,7 @@ function showHebrewLineForPlayback(tropes) {
 
  const hebrewLineBox =
   document.getElementById("hebrewLineText");
-
+hebrewLineBox.style.fontSize = "34px";
 hebrewLineBox.innerHTML = "";
 
 tropes.forEach(function(item, index) {
@@ -2127,6 +3035,98 @@ const notePlaybackCheckbox =
 
 const smoothPlaybackCheckbox =
   document.getElementById("smoothPlaybackCheckbox");
+
+const pocketTorahControl =
+  document.getElementById("pocketTorahControl");
+
+const pocketTorahCheckbox =
+  document.getElementById("pocketTorahCheckbox");
+
+pocketTorahCheckbox.addEventListener("change", function() {
+  usePocketTorah = pocketTorahCheckbox.checked;
+});
+
+function playPocketTorahAudio(lineNumber) {
+
+  const lineData =
+    ptLineData[lineNumber - 1];
+
+  if (!lineData) {
+    console.error(
+      "Pocket Torah line data not found:",
+      lineNumber
+    );
+    return;
+  }
+
+  /*
+    Remove the stop monitor from any previous
+    Pocket Torah line playback.
+  */
+  if (playPocketTorahAudio.stopHandler) {
+    player.removeEventListener(
+      "timeupdate",
+      playPocketTorahAudio.stopHandler
+    );
+
+    playPocketTorahAudio.stopHandler = null;
+  }
+
+  player.pause();
+
+  player.src =
+    lineData.audioPath;
+
+  player.currentTime =
+    lineData.startTime;
+
+  /*
+    Stop when this verse reaches its prepared
+    Pocket Torah end time.
+  */
+
+  highlightLyricsLineForPlayAll(lineNumber);
+  scrollLyricsLineIntoView(lineNumber);
+  showTropeTrainerCreditLine(lineNumber);
+  playPocketTorahAudio.stopHandler =
+    function() {
+
+      if (
+        player.currentTime >=
+        lineData.endTime
+      ) {
+        player.pause();
+
+        player.removeEventListener(
+          "timeupdate",
+          playPocketTorahAudio.stopHandler
+        );
+
+               playPocketTorahAudio.stopHandler = null;
+
+        clearLyricsPlayingHighlight();
+
+        document.getElementById(
+          "hebrewLinePopup"
+        ).style.display = "none";
+
+        audioPlaybackMode = null;
+      }
+    };
+
+  player.addEventListener(
+    "timeupdate",
+    playPocketTorahAudio.stopHandler
+  );
+
+  player.play();
+
+  console.log(
+    "Pocket Torah line playback:",
+    lineNumber,
+    lineData
+  );
+}
 
 notePlaybackCheckbox.addEventListener("change", function() {
 
@@ -2184,6 +3184,7 @@ ipadTrace("ENTER playSmooth");
 
     if (!response.ok) {
       alert("Could not load " + wavPath);
+audioPlaybackMode = null;
       return;
     }
 
@@ -2207,10 +3208,11 @@ ipadTrace("ENTER playSmooth");
     smoothAudioContext.destination
   );
 
-  smoothSourceNode.onended = function() {
-    document.getElementById("hebrewLinePopup").style.display = "none";
-    smoothSourceNode = null;
-  };
+ smoothSourceNode.onended = function() {
+  document.getElementById("hebrewLinePopup").style.display = "none";
+  smoothSourceNode = null;
+  audioPlaybackMode = null;
+};
 
   smoothSourceNode.start();
 }
@@ -2438,23 +3440,76 @@ function closeActiveFileInfoPopup() {
   document.getElementById("activeFileInfoPopup").style.display = "none";
 }
 
-function showTropeTrainerCreditLine(lineNumber) {
+// Shared attribution catalog; may be reused by Sefaria and other applications.
+// Place LyricsSources.json alongside the TropePlayer application HTML.
+let lyricsSourcesCatalog = null;
+let displayedLyricsCreditLine = null;
+const lyricsSourcesReady = fetch("LyricsSources.json", { cache: "no-store" })
+  .then(response => {
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
+  })
+  .then(data => {
+    if (!data || !data.sources || typeof data.sources !== "object") {
+      throw new Error("Missing sources object");
+    }
+    lyricsSourcesCatalog = data.sources;
+    if (displayedLyricsCreditLine !== null &&
+        document.getElementById("hebrewLinePopup")?.style.display === "block") {
+      showTropeTrainerCreditLine(displayedLyricsCreditLine);
+    }
+    console.log("[Lyrics Sources] Loaded LyricsSources.json");
+  })
+  .catch(err => {
+    console.warn("[Lyrics Sources] Catalog unavailable; using existing credit text.", err);
+  });
 
-  const popup = document.getElementById("hebrewLinePopup");
-
-  document.getElementById("hebrewLineText").innerHTML =
-    "Audio playback for line " +
-    lineNumber +
-    " generated by TropeTrainer.Com";
-
-  if (lineNumber === 1) {
-    popup.style.top = "420px";
-  } else {
-    popup.style.top = "200px";
-  }
-
-  popup.style.display = "block";
+// Match the same local WAV selection priority used by resolveLineAudioUrl().
+function getLocalLineAudioFilename(lineNumber) {
+  if (parshaRepositorySource !== "local") return null;
+  const title = document.getElementById("activeFileViewerTitle");
+  if (!title) return null;
+  const stem = (title.textContent.trim() + "_line" + lineNumber).toLowerCase();
+  const exact = stem + ".wav";
+  const matches = Array.from(localLineAudioFiles.keys()).filter(name =>
+    name === exact || (name.startsWith(stem + "_") && name.endsWith(".wav"))
+  );
+  return matches.includes(exact) ? exact : (matches.sort()[0] || null);
 }
+
+function getLineAudioSourceId(lineNumber) {
+  if (usePocketTorah) return null; // PT uses its own API audio, not the local WAV.
+  const fileName = getLocalLineAudioFilename(lineNumber);
+  if (!fileName) return null;
+  const match = fileName.match(/_line\d+_([^/\\]+)\.wav$/i);
+  return match ? match[1].toUpperCase() : null;
+}
+
+function showTropeTrainerCreditLine(lineNumber) {
+  displayedLyricsCreditLine = lineNumber;
+  const popup = document.getElementById("hebrewLinePopup");
+  const messageBox = document.getElementById("hebrewLineText");
+  messageBox.style.fontSize = "24px";
+
+  const sourceId = getLineAudioSourceId(lineNumber);
+  const source = sourceId && lyricsSourcesCatalog && lyricsSourcesCatalog[sourceId];
+  if (source) {
+    const details = [source.name, source.location].filter(Boolean);
+    messageBox.textContent = "Audio playback for line " + lineNumber +
+      " — " + details.join(" — ");
+    console.log("[Lyrics Audio] Source:", sourceId, details.join(" — "));
+  } else if (usePocketTorah) {
+    messageBox.textContent = "Audio playback for line " + lineNumber +
+      " is from an API connection to PocketTorah.com";
+  } else {
+    messageBox.textContent = "Audio playback for line " + lineNumber +
+      " is derived from a recording of an audio segment originally generated by TropeTrainer.com";
+    if (sourceId) console.warn("[Lyrics Audio] Unknown or unloaded source:", sourceId);
+  }
+  popup.style.display = "block";
+  positionLyricsAttribution(lineNumber);
+}
+
 function getHoverText(tropeName) {
   const tropeInfo = findTropeInfo(tropeName);
 
@@ -2483,7 +3538,29 @@ function initializeTropeHoverBoxClickClose() {
     hoverBox.style.display = "none";
   };
 }
-function playTropeTrainerLineAudio(wavPath, lineNumber) {
+
+
+// Resolve local line WAV files from the selected outer directory.
+// Prefer an unsuffixed recording; otherwise accept a source suffix (_TINR etc.).
+async function resolveLineAudioUrl(wavPath, lineNumber) {
+  if (parshaRepositorySource !== "local") return wavPath;
+  const chosen = getLocalLineAudioFilename(lineNumber);
+  const sectionName = document.getElementById("activeFileViewerTitle").textContent.trim();
+  const stem = (sectionName + "_line" + lineNumber).toLowerCase();
+  if (!chosen) {
+    console.warn("[Audio] LOCAL WAV missing:", stem);
+    return null;
+  }
+  const file = await localLineAudioFiles.get(chosen).getFile();
+  if (localAudioObjectUrl) URL.revokeObjectURL(localAudioObjectUrl);
+  localAudioObjectUrl = URL.createObjectURL(file);
+  console.log("[Audio] Source: LOCAL; Loaded:", chosen);
+  return localAudioObjectUrl;
+}
+
+async function playTropeTrainerLineAudio(wavPath, lineNumber) {
+  const resolvedPath = await resolveLineAudioUrl(wavPath, lineNumber);
+  if (!resolvedPath) { selectedAudioUnavailable(); return; }
   console.log("Playing TropeTrainer audio:");
   console.log("Line:", lineNumber);
   console.log("WAV path:", wavPath);
@@ -2493,7 +3570,7 @@ function playTropeTrainerLineAudio(wavPath, lineNumber) {
   player.onended = null;
   player.onerror = null;
 
-  player.src = wavPath + "?v=" + Date.now();
+  player.src = parshaRepositorySource === "local" ? resolvedPath : wavPath + "?v=" + Date.now();
   player.load();
 
   player.onended = function() {
@@ -2501,9 +3578,12 @@ function playTropeTrainerLineAudio(wavPath, lineNumber) {
 
     document.getElementById("hebrewLinePopup").style.display =
       "none";
+  audioPlaybackMode = null;
   };
 
   player.onerror = function() {
+    if (parshaRepositorySource === "local") { selectedAudioUnavailable(); return; }
+    selectedAudioUnavailable();
     clearLyricsPlayingHighlight();
 
     console.error(
@@ -2514,14 +3594,17 @@ function playTropeTrainerLineAudio(wavPath, lineNumber) {
 
     document.getElementById("hebrewLinePopup").style.display =
       "none";
+  audioPlaybackMode = null;
   };
 
   const playPromise = player.play();
 
   if (playPromise && typeof playPromise.catch === "function") {
     playPromise.catch(function(err) {
+      if (parshaRepositorySource === "local") { console.error("Local WAV play failed:", err); selectedAudioUnavailable(); return; }
+      selectedAudioUnavailable();
       clearLyricsPlayingHighlight();
-
+audioPlaybackMode = null;
       console.error(
         "player.play() failed:",
         wavPath,
@@ -2677,13 +3760,29 @@ function formatTropeNameForDisplay(tropeName) {
 
 document.getElementById("playAllLyricsBtn").onclick = function(event) {
   event.stopPropagation();
-
+  if (
+    audioPlaybackMode !== null &&
+    audioPlaybackMode !== "playAll"
+  ) {
+    return;
+  }
+// Stopping never requires Ctrl, including a Ctrl-started WAV sequence.
   if (playAllEnable) {
     stopPlayAllLyrics();
     return;
   }
+  if (event.ctrlKey) {
+    playAllLyricsLines(true);
+    return;
+  }
+  if (usePocketTorah) {
+    playPocketTorahAll();
+    return;
+  }
+  if (parshaRepositorySource === "github" && !onlineHHCatalog) { selectedAudioUnavailable(); return; }
+  if (parshaRepositorySource === "local" && !getLocalFullTracks()) { selectedAudioUnavailable(); return; }
 
-  playAllLyricsLines();
+  playAllLyricsLines(false);
 };
 
 function setPlayAllButtonRunning() {
@@ -2705,7 +3804,10 @@ function setPlayAllButtonStopped() {
 function stopPlayAllLyrics() {
   playAllEnable = false;
 
+  onlinePlaybackGeneration++;
+  if (onlineMp3Cancel) onlineMp3Cancel();
   player.pause();
+  if (localMp3StopTimer) { clearInterval(localMp3StopTimer); localMp3StopTimer = null; }
   player.currentTime = 0;
 
   if (playAllResolve) {
@@ -2718,10 +3820,12 @@ function stopPlayAllLyrics() {
   setPlayAllButtonStopped();
 
   document.getElementById("hebrewLinePopup").style.display = "none";
+  if (parshaRepositorySource === "local" || onlineHHCatalog) audioPlaybackMode = null;
 }
 
-async function playAllLyricsLines() {
+async function playAllLyricsLines(forceWav = false) {
   playAllEnable = true;
+audioPlaybackMode = "playAll";
   setPlayAllButtonRunning();
 
   const sectionName =
@@ -2744,17 +3848,59 @@ async function playAllLyricsLines() {
 
       highlightLyricsLineForPlayAll(lineNumber);
       scrollLyricsLineIntoView(lineNumber);
-      showTropeTrainerCreditLine(lineNumber);
+      if (forceWav || (!onlineHHCatalog && parshaRepositorySource !== "local")) showTropeTrainerCreditLine(lineNumber);
 
-      await playTropeTrainerLineAudioAndWait(wavPath, lineNumber);
+      if (forceWav) {
+        const wavPlayed = await playTropeTrainerLineAudioAndWait(wavPath, lineNumber);
+        if (wavPlayed === false) break;
+      } else if (parshaRepositorySource === "local") {
+        const tracks = getLocalFullTracks();
+        if (tracks) {
+          const track = tracks.find(t => Number(t.lineNumber) === lineNumber);
+          try {
+            localMp3Credit(lineNumber);
+            await playLocalMp3Track(track);
+          } catch (err) {
+            console.error("Local MP3 Play All failed", err);
+            localNoAudio(); break;
+          }
+        } else { localNoAudio(); break; }
+      } else if (onlineHHCatalog) {
+        if (!onlineHHIsTimed()) {
+          onlineHHUnavailable("The " + onlineHHSource + " playback engine is not yet implemented in TropePlayer.");
+          break;
+        }
+        const track = onlineHHTracks()?.find(t => Number(t.lineNumber) === lineNumber);
+        if (!track) { onlineHHUnavailable("No " + onlineHHSource + " recording for line " + lineNumber); break; }
+        const generation = onlinePlaybackGeneration;
+        try {
+          localMp3CreditOnline(lineNumber);
+          await playLocalMp3Track(track);
+          if (generation !== onlinePlaybackGeneration) break;
+        } catch (err) {
+          if (!playAllEnable || generation !== onlinePlaybackGeneration) break;
+          onlineHHUnavailable("Online HH audio failed: " + err.message);
+          break;
+        }
+      } else {
+        break; // No WAV Play All in ordinary playback.
+      }
 
       if (!playAllEnable) {
         return;
       }
     }
 
+  } catch (err) {
+    if (parshaRepositorySource === "local") {
+      console.error("Local Play All error:", err);
+      localNoAudio();
+    } else {
+      throw err;
+    }
   } finally {
     playAllEnable = false;
+audioPlaybackMode = null;
     playAllResolve = null;
     setPlayAllButtonStopped();
     clearLyricsPlayingHighlight();
@@ -2783,7 +3929,9 @@ function highlightLyricsLineForPlayAll(lineNumber) {
   }
 }
 
-function playTropeTrainerLineAudioAndWait(wavPath, lineNumber) {
+async function playTropeTrainerLineAudioAndWait(wavPath, lineNumber) {
+  const resolvedPath = await resolveLineAudioUrl(wavPath, lineNumber);
+  if (!resolvedPath) { selectedAudioUnavailable(); return false; }
   return new Promise(function(resolve) {
 
     let alreadyResolved = false;
@@ -2808,16 +3956,17 @@ function playTropeTrainerLineAudioAndWait(wavPath, lineNumber) {
     player.onended = null;
     player.onerror = null;
 
-    player.src = wavPath + "?v=" + Date.now();
+    player.src = parshaRepositorySource === "local" ? resolvedPath : wavPath + "?v=" + Date.now();
     player.load();
 
     player.onended = finishPlayback;
-    player.onerror = finishPlayback;
+    player.onerror = function() { if (playAllEnable) selectedAudioUnavailable(); finishPlayback(); };
 
     const playPromise = player.play();
 
     if (playPromise && typeof playPromise.catch === "function") {
       playPromise.catch(function() {
+        if (playAllEnable) selectedAudioUnavailable();
         finishPlayback();
       });
     }
@@ -2844,7 +3993,10 @@ function isYHVH(hebrewText) {
   const consonants =
     String(hebrewText || "").replace(/[\u0591-\u05C7]/g, "");
 
-  return consonants.includes("יהוה");
+  return (
+    consonants.includes("יהוה") ||
+    consonants.includes("יי")
+  );
 }
 
 function stripYHVHVowelsOnly(hebrew) {
