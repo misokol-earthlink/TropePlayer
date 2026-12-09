@@ -1922,6 +1922,23 @@ function localMp3CreditOnline(lineNumber) {
 }
 
 async function readParshaRepositoryJson(fileName, optionalFile) {
+  if (parshaRepositorySource === 'alternateGithub') {
+    const path = githubRepositoryPaths.includes(fileName) ? fileName :
+      githubRepositoryPaths.find(p => p.toLowerCase() === fileName.toLowerCase());
+    if (!path) {
+      if (optionalFile) return null;
+      throw new Error('GitHub file not found: ' + fileName);
+    }
+    const url = 'https://raw.githubusercontent.com/' + encodeURIComponent(githubRepositoryAccount) +
+      '/TropeJSON/main/' + path.split('/').map(encodeURIComponent).join('/');
+    const response = await fetch(url, {cache: 'no-store'});
+    if (!response.ok) {
+      if (optionalFile && response.status === 404) return null;
+      throw new Error('Could not load ' + path + ': HTTP ' + response.status);
+    }
+    return response.json();
+  }
+
   if (parshaRepositorySource === "local") {
     const localFile = localParshaFiles.get(fileName);
 
@@ -1960,6 +1977,80 @@ async function readParshaRepositoryJson(fileName, optionalFile) {
   return parsed;
 }
 
+// Alternate GitHub repository selection: independent of the normal file loader.
+let githubSelectorBusy = false;
+let githubRepositoryPaths = [];
+let githubRepositoryAccount = null;
+
+function requestGitHubAccount() {
+  return new Promise(resolve => {
+    const popup = window.open('GitHubAccount.html', 'GitHubAccount', 'width=620,height=420');
+    if (!popup) { alert('Please allow the GitHub account popup.'); resolve(null); return; }
+    let timer, grace;
+    function finish(name) {
+      window.removeEventListener('message', receive);
+      clearInterval(timer); clearTimeout(grace);
+      resolve(name);
+    }
+    function receive(event) {
+      if (event.origin !== location.origin || event.source !== popup ||
+          event.data?.type !== 'TropePlayer.GitHubAccount') return;
+      finish(event.data.status === 'confirmed' ? event.data.accountName : null);
+    }
+    window.addEventListener('message', receive);
+    timer = setInterval(() => {
+      if (popup.closed) { clearInterval(timer); grace = setTimeout(() => finish(null), 500); }
+    }, 100);
+  });
+}
+
+async function queryGitHubRepositoryPaths(account) {
+  const base = 'https://api.github.com/repos/' + encodeURIComponent(account) + '/TropeJSON';
+  async function get(url, missingMessage) {
+    const response = await fetch(url, { headers: { Accept: 'application/vnd.github+json' } });
+    if (response.status === 404) throw new Error(missingMessage);
+    if (response.status === 403 || response.status === 429) throw new Error('GitHub access restricted or API rate limit reached.');
+    if (!response.ok) throw new Error('GitHub request failed: HTTP ' + response.status);
+    return response.json();
+  }
+  await get(base, 'Public TropeJSON repository not found for ' + account + '.');
+  const data = await get(base + '/git/trees/main?recursive=1', 'The main branch was not found in TropeJSON.');
+  if (data.truncated || !Array.isArray(data.tree)) throw new Error('GitHub did not return a complete repository file list.');
+  return data.tree.filter(item => item.type === 'blob' && /\.json$/i.test(item.path))
+    .map(item => item.path).sort((a,b) => a.localeCompare(b));
+}
+
+async function startGitHubPortionSelection() {
+  if (githubSelectorBusy) return;
+  githubSelectorBusy = true;
+  githubRepositoryPaths = [];
+  githubRepositoryAccount = null;
+  closeActiveFilesSelector();
+  try {
+    const account = await requestGitHubAccount();
+    if (!account) return;
+    if (typeof account !== 'string' || account.length > 39 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(account)) throw new Error('Invalid GitHub account name.');
+    const paths = await queryGitHubRepositoryPaths(account);
+    const portions = paths.filter(path => !/_lyrics\.json$/i.test(path));
+    if (!portions.length) { alert('No portion JSON files found in the TropeJSON repository.'); return; }
+    githubRepositoryAccount = account;
+    githubRepositoryPaths = paths;
+    const select = document.getElementById('activeFilesSelect');
+    select.innerHTML = '';
+    for (const path of portions) {
+      const option = document.createElement('option');
+      option.value = path;
+      option.textContent = path.replace(/\.json$/i, '');
+      select.appendChild(option);
+    }
+    select.onchange = null;
+    parshaRepositorySource = 'alternateGithub';
+    document.getElementById('activeFilesPopup').style.display = 'block';
+  } catch (error) {
+    alert('GitHub selection: ' + error.message);
+  } finally { githubSelectorBusy = false; }
+}
+
 async function openActiveFilesSelector(
   useEditMode = false
 ) {
@@ -1987,6 +2078,8 @@ async function openActiveFilesSelector(
   // Each new Active Files session begins with GitHub and the Local option.
   // The local folder remains active only during the current loading session.
   parshaRepositorySource = "github";
+  githubRepositoryAccount = null;
+  githubRepositoryPaths = [];
   localParshaFiles = new Map();
   localAudioDirectoryHandle = null;
   localLineAudioFiles = new Map();
@@ -2018,8 +2111,7 @@ async function openActiveFilesSelector(
     async function() {
 
       if (select.value === "__GITHUB__") {
-        editExistingMode = false;
-        closeActiveFilesSelector();
+        await startGitHubPortionSelection();
         return;
       }
 
@@ -2109,8 +2201,7 @@ async function loadSelectedActiveFile() {
   const selectedFile = document.getElementById("activeFilesSelect").value;
 
   if (selectedFile === "__GITHUB__") {
-    editExistingMode = false;
-    closeActiveFilesSelector();
+    await startGitHubPortionSelection();
     return;
   }
 
@@ -2119,7 +2210,7 @@ async function loadSelectedActiveFile() {
     return;
   }
  const jsonFile =
-    selectedFile.endsWith(".json")
+    /\.json$/i.test(selectedFile)
       ? selectedFile
       : selectedFile + ".json";
 
@@ -2199,7 +2290,7 @@ if (editExistingMode) {
 
 } else {
 
-  openActiveFileViewer(selectedFile, data);
+  openActiveFileViewer(parshaRepositorySource === "alternateGithub" ? selectedFile.split("/").pop().replace(/\.json$/i, "") : selectedFile, data);
 
 }
 
@@ -2214,8 +2305,8 @@ async function loadMatchingLyricsFile(selectedFile) {
 
 ipadTrace("ENTER loadMatchingLyrcsFile");
 const baseName =
-  selectedFile.endsWith(".json")
-    ? selectedFile.replace(".json", "")
+  /\.json$/i.test(selectedFile)
+    ? selectedFile.replace(/\.json$/i, "")
     : selectedFile;
 
 
@@ -2459,7 +2550,7 @@ lyricsRow.onclick = function(event) {
     playTropeTrainerLineAudio(wavPath, lineNumber);
     return;
   }
-  if (!usePocketTorah && parshaRepositorySource === "github" && !onlineHHCatalog) {
+  if (!usePocketTorah && (parshaRepositorySource === "github" || parshaRepositorySource === "alternateGithub") && !onlineHHCatalog) {
     selectedAudioUnavailable();
     return;
   }
@@ -3779,7 +3870,7 @@ document.getElementById("playAllLyricsBtn").onclick = function(event) {
     playPocketTorahAll();
     return;
   }
-  if (parshaRepositorySource === "github" && !onlineHHCatalog) { selectedAudioUnavailable(); return; }
+  if ((parshaRepositorySource === "github" || parshaRepositorySource === "alternateGithub") && !onlineHHCatalog) { selectedAudioUnavailable(); return; }
   if (parshaRepositorySource === "local" && !getLocalFullTracks()) { selectedAudioUnavailable(); return; }
 
   playAllLyricsLines(false);
