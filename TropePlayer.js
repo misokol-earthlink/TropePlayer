@@ -2998,7 +2998,13 @@ audioPlaybackMode = null;
     });
 }
 
+// The lyrics-view checkbox controls synthesized trope-note WAV playback only.
+function tropePlaybackWavPath(playbackName, highHoliday) {
+  return audioPath + encodeURIComponent(playbackName + (highHoliday ? "HH" : "") + ".wav");
+}
+
 async function playTropeSequence(tropes) {
+  const highHoliday = document.getElementById("playbackHighHolidayCheckbox").checked;
 
   console.log("Starting trope sequence. Count:", tropes.length);
   console.log("Tropes array:", tropes);
@@ -3011,8 +3017,7 @@ async function playTropeSequence(tropes) {
       tropes[i].playbackName;
 
    const wavFile =
-  audioPath +
-  encodeURIComponent(playbackName + ".wav") +
+  tropePlaybackWavPath(playbackName, highHoliday) +
   "?v=" +
   Date.now();
 
@@ -3247,6 +3252,7 @@ smoothPlaybackCheckbox.addEventListener("change", function() {
 });
 
 async function playSmooth(lineNumber) {
+  const highHoliday = document.getElementById("playbackHighHolidayCheckbox").checked;
 ipadTrace("ENTER playSmooth");
   const lineItems = activeFileLines[lineNumber];
 
@@ -3272,8 +3278,7 @@ ipadTrace("ENTER playSmooth");
     const playbackName = lineItems[i].playbackName;
 
     const wavPath =
-      audioPath +
-      encodeURIComponent(playbackName + ".wav");
+      tropePlaybackWavPath(playbackName, highHoliday);
 
     const response = await fetch(
   wavPath + "?v=" + Date.now(),
