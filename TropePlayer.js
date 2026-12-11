@@ -1535,111 +1535,93 @@ async function chooseLocalParshaRepositoryFolder() {
   }
 }
 
-async function getLocalParshaRepositoryHandle(selectedHandle) {
-  if (!selectedHandle) {
-    return null;
-  }
+// Persist the directory handle, not a machine-specific path.
+let localFolderStack = [];
+let savedLocalFolder = null;
+let localFolderReady = false;
+function localFolderStorage(write, handle) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("TropePlayerLocal", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("folders");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction("folders", write ? "readwrite" : "readonly");
+      const store = tx.objectStore("folders");
+      const op = write ? store.put(handle, "LocalParshaFolder") : store.get("LocalParshaFolder");
+      tx.oncomplete = () => { db.close(); resolve(op.result); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+const localFolderRestore = localFolderStorage(false).then(handle => {
+  savedLocalFolder = handle || null;
+}).catch(err => console.warn("Local folder restore:", err)).finally(() => { localFolderReady = true; });
 
-  // Allow either the ParshaRepository folder itself or its parent/root.
-  if (selectedHandle.name === "ParshaRepository") {
-    return selectedHandle;
+async function renderLocalFolder() {
+  const folder = localFolderStack.at(-1);
+  const select = document.getElementById("activeFilesSelect");
+  const files = new Map(), dirs = new Map();
+  for await (const [name, handle] of folder.entries()) {
+    if (handle.kind === "directory") dirs.set(name, handle);
+    else files.set(name, handle);
   }
-
+  localParshaFiles = files;
+  localPortionHandles = dirs;
+  select.replaceChildren();
+  const add = (value, label) => { const o = document.createElement("option"); o.value = value; o.textContent = label; select.appendChild(o); };
+  add("", "Select a folder or JSON file");
+  if (localFolderStack.length > 1) add("__LOCAL_UP__", "[Parent folder]");
+  for (const name of [...dirs.keys()].sort((a,b) => a.localeCompare(b))) add("dir:" + name, "[Folder] " + name);
+  for (const name of [...files.keys()].filter(n => /\.json$/i.test(n)).sort((a,b) => a.localeCompare(b))) add(name, name);
+  document.getElementById("localFolderControls").hidden = false;
+  document.getElementById("localFolderPath").textContent = localFolderStack.map(d => d.name).join(" / ");
+  select.onchange = async () => {
+    try {
+      if (select.value === "__LOCAL_UP__") { localFolderStack.pop(); await renderLocalFolder(); }
+      else if (select.value.startsWith("dir:")) { localFolderStack.push(dirs.get(select.value.slice(4))); await renderLocalFolder(); }
+    } catch (err) { alert("Local folder: " + err.message); }
+  };
+}
+async function activateLocalParshaRepository(change = false) {
   try {
-    return await selectedHandle.getDirectoryHandle("ParshaRepository");
-  } catch (err) {
-    if (err && err.name === "NotFoundError") {
-      return null;
-    }
-    throw err;
-  }
-}
-
-async function buildLocalParshaFileMap(parshaDirectoryHandle) {
-  const fileMap = new Map();
-
-  for await (const [name, handle] of parshaDirectoryHandle.entries()) {
-    if (handle.kind === "file") {
-      fileMap.set(name, handle);
-    }
-  }
-
-  return fileMap;
-}
-
-function getLocalParshaNames(fileMap) {
-  return Array.from(fileMap.keys())
-    .filter(function(fileName) {
-      return fileName.toLowerCase().endsWith(".json") &&
-             fileName.toLowerCase() !== "index.json" &&
-             !fileName.toLowerCase().endsWith("_lyrics.json");
-    })
-    .map(function(fileName) {
-      return fileName.slice(0, -5);
-    })
-    .sort(function(a, b) {
-      return a.localeCompare(b);
-    });
-}
-
-async function activateLocalParshaRepository() {
-  const selectedHandle = await chooseLocalParshaRepositoryFolder();
-  if (!selectedHandle) return false;
-  // New source-root layout: HH_TINR.json and one directory per portion.
-  const portions = new Map();
-  let catalog = null;
-  for await (const [name, handle] of selectedHandle.entries()) {
-    if (handle.kind === "file" && /^HH_[^/]+\.json$/i.test(name)) {
-      try {
-        const candidate = JSON.parse(await (await handle.getFile()).text());
-        if (candidate.readings && Array.isArray(candidate.readings)) catalog = candidate;
-      } catch (err) { console.warn("Invalid local HH catalog", name, err); }
-    }
-    if (handle.kind === "directory" && name !== "ParshaRepository") {
-      if (await getLocalParshaRepositoryHandle(handle)) portions.set(name, handle);
-    }
-  }
-  if (portions.size) {
-    localSourceCatalog = catalog;
-    localPortionHandles = portions;
-    localSelectedPortion = null;
+    // Restore is initiated at script load, before the user's selection gesture.
+    let handle = change ? null : savedLocalFolder;
+    if (!handle) handle = await chooseLocalParshaRepositoryFolder();
+    else if (await handle.queryPermission({mode:"read"}) !== "granted" &&
+             await handle.requestPermission({mode:"read"}) !== "granted") return false;
+    if (!handle) return false;
+    savedLocalFolder = handle;
+    try { await localFolderStorage(true, handle); } catch (err) { console.warn("Folder could not be saved:", err); alert("Folder selected, but browser storage could not save it for next time."); }
+    localFolderStack = [handle];
     parshaRepositorySource = "local";
-    activeFiles = [...portions.keys()].sort((a,b) => a.localeCompare(b));
-    populateActiveFilesSelect(activeFiles, false);
-    console.log("[Local] Source root:", selectedHandle.name, "portions:", activeFiles);
+    await renderLocalFolder();
     return true;
-  }
-  // Preserve the existing single-portion local selection behavior.
-  const parshaDirectoryHandle = await getLocalParshaRepositoryHandle(selectedHandle);
-  if (!parshaDirectoryHandle) {
-    alert("No portion folders or ParshaRepository found in the selected directory.");
-    return false;
-  }
-  const candidateMap = await buildLocalParshaFileMap(parshaDirectoryHandle);
-  const localNames = getLocalParshaNames(candidateMap);
-  if (!localNames.length) { alert("No Parsha JSON files were found in ParshaRepository."); return false; }
-  localSourceCatalog = null;
-  onlineHHSource = null; onlineHHCatalog = null; onlineHHReading = null;
-  localPortionHandles = new Map();
-  localSelectedPortion = null;
-  await setLocalPortionFiles(selectedHandle, candidateMap);
-  activeFiles = localNames;
-  populateActiveFilesSelect(activeFiles, false);
-  return true;
+  } catch (err) { alert("Local folder: " + err.message); return false; }
 }
-
-async function setLocalPortionFiles(portionHandle, knownMap = null) {
-  const repository = await getLocalParshaRepositoryHandle(portionHandle);
-  if (!repository) throw new Error("ParshaRepository missing in " + portionHandle.name);
-  localParshaFiles = knownMap || await buildLocalParshaFileMap(repository);
-  localAudioDirectoryHandle = portionHandle;
+async function prepareLocalFile() {
+  const folder = localFolderStack.at(-1);
+  localAudioDirectoryHandle = folder;
   localLineAudioFiles = new Map();
-  for await (const [name, handle] of portionHandle.entries()) {
-    if (handle.kind === "file" && name.toLowerCase().endsWith(".wav"))
-      localLineAudioFiles.set(name.toLowerCase(), handle);
+  localSourceCatalog = null;
+  localSelectedPortion = folder.name;
+  // Preserve legacy layouts with WAVs beside the ParshaRepository folder.
+  const audioFolders = [folder];
+  if (folder.name.toLowerCase() === "parsharepository" && localFolderStack.length > 1) {
+    audioFolders.push(localFolderStack.at(-2));
+    localSelectedPortion = localFolderStack.at(-2).name;
   }
-  localSelectedPortion = portionHandle.name;
-  parshaRepositorySource = "local";
+  for (const dir of audioFolders) for await (const [name, handle] of dir.entries()) {
+    if (handle.kind === "file" && /\.wav$/i.test(name) && !localLineAudioFiles.has(name.toLowerCase())) localLineAudioFiles.set(name.toLowerCase(), handle);
+  }
+  for (const dir of [...localFolderStack].reverse()) {
+    for await (const [name, handle] of dir.entries()) {
+      if (handle.kind === "file" && /^HH_[^/]+\.json$/i.test(name)) {
+        try { const data = JSON.parse(await (await handle.getFile()).text()); if (Array.isArray(data.readings)) { localSourceCatalog = data; break; } } catch (err) { console.warn(err); }
+      }
+    }
+    if (localSourceCatalog) break;
+  }
 }
 
 function getLocalFullTracks() {
@@ -1940,7 +1922,7 @@ async function readParshaRepositoryJson(fileName, optionalFile) {
   }
 
   if (parshaRepositorySource === "local") {
-    const localFile = localParshaFiles.get(fileName);
+    const localFile = localParshaFiles.get(fileName) || localParshaFiles.get([...localParshaFiles.keys()].find(n => n.toLowerCase() === fileName.toLowerCase()));
 
     if (!localFile) {
       if (optionalFile) {
@@ -2015,9 +1997,9 @@ async function queryGitHubRepositoryPaths(account) {
     return response.json();
   }
   await get(base, 'Public TropeJSON repository not found for ' + account + '.');
-  const data = await get(base + '/git/trees/main?recursive=1', 'The main branch was not found in TropeJSON.');
+  const data = await get(base + '/git/trees/main', 'The main branch was not found in TropeJSON.');
   if (data.truncated || !Array.isArray(data.tree)) throw new Error('GitHub did not return a complete repository file list.');
-  return data.tree.filter(item => item.type === 'blob' && /\.json$/i.test(item.path))
+  return data.tree.filter(item => item.type === 'blob' && !item.path.includes('/') && /\.json$/i.test(item.path))
     .map(item => item.path).sort((a,b) => a.localeCompare(b));
 }
 
@@ -2083,6 +2065,7 @@ async function openActiveFilesSelector(
   githubRepositoryAccount = null;
   githubRepositoryPaths = [];
   githubOuterSelectionHandler = null;
+  document.getElementById("localFolderControls").hidden = true;
   localParshaFiles = new Map();
   localAudioDirectoryHandle = null;
   localLineAudioFiles = new Map();
@@ -2145,6 +2128,7 @@ async function openActiveFilesSelector(
       }
     };
 
+  document.getElementById("changeLocalFolderBtn").onclick = () => activateLocalParshaRepository(true);
   popup.style.display = "block";
 }
 
@@ -2215,6 +2199,7 @@ async function loadSelectedActiveFile() {
  ipadTrace("ENTER SelectedActiveFile");
   const selectedFile = document.getElementById("activeFilesSelect").value;
 
+  if (selectedFile === "__LOCAL__") { await activateLocalParshaRepository(); return; }
   if (selectedFile === "__GITHUB__") {
     await startGitHubPortionSelection();
     return;
@@ -2230,8 +2215,12 @@ async function loadSelectedActiveFile() {
       : selectedFile + ".json";
 
   try {
-    if (parshaRepositorySource === "local" && localPortionHandles.has(selectedFile)) {
-      await setLocalPortionFiles(localPortionHandles.get(selectedFile));
+    if (parshaRepositorySource === "local") {
+      if (!/\.json$/i.test(selectedFile) || /_lyrics/i.test(selectedFile) || /^index\.json$/i.test(selectedFile)) {
+        alert("Please select a Trope JSON file, not a Lyrics or index JSON file.");
+        return;
+      }
+      await prepareLocalFile();
     }
 console.log("selectedFile =", selectedFile);
 console.log("jsonFile =", jsonFile);
